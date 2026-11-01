@@ -3585,9 +3585,14 @@ impl Niri {
     }
 
     pub fn remove_output(&mut self, output: &Output) {
-        for layer in layer_map_for_output(output).layers() {
+        let mut layer_map = layer_map_for_output(output);
+        let layers: Vec<_> = layer_map.layers().cloned().collect();
+        for layer in layers {
             layer.layer_surface().send_close();
+            layer_map.unmap_layer(&layer);
+            self.mapped_layer_surfaces.remove(&layer);
         }
+        drop(layer_map);
 
         self.layout.remove_output(output);
         self.global_space.unmap_output(output);
