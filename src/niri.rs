@@ -207,6 +207,7 @@ use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+const CLEAR_COLOR_SEALED: [f32; 4] = [0., 0., 0., 1.];
 
 // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
 // second, so with the worst timing the maximum interval between two frame callbacks for a surface
@@ -637,6 +638,7 @@ pub struct PointContents {
 pub enum LockState {
     #[default]
     Unlocked,
+    Sealed,
     WaitingForSurfaces {
         confirmation: SessionLocker,
         deadline_token: RegistrationToken,
@@ -3267,7 +3269,11 @@ impl Niri {
             horizontal_finger_scroll_tracker: ScrollTracker::new(10),
             mods_with_finger_scroll_binds,
 
-            lock_state: LockState::Unlocked,
+            lock_state: if is_session_instance {
+                LockState::Sealed
+            } else {
+                LockState::Unlocked
+            },
             locked_hint: None,
 
             screenshot_ui,
@@ -3558,7 +3564,14 @@ impl Niri {
             xray: Xray::new(),
             lock_render_state,
             lock_surface: None,
-            lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
+            lock_color_buffer: SolidColorBuffer::new(
+                size,
+                if matches!(self.lock_state, LockState::Sealed) {
+                    CLEAR_COLOR_SEALED
+                } else {
+                    CLEAR_COLOR_LOCKED
+                },
+            ),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
             blend_description: None,
@@ -7417,7 +7430,7 @@ impl Niri {
     pub fn is_locked(&self) -> bool {
         match self.lock_state {
             LockState::Unlocked | LockState::WaitingForSurfaces { .. } => false,
-            LockState::Locking(_) | LockState::Locked(_) => true,
+            LockState::Sealed | LockState::Locking(_) | LockState::Locked(_) => true,
         }
     }
 
@@ -7428,6 +7441,17 @@ impl Niri {
             LockState::WaitingForSurfaces { .. } | LockState::Locking(_)
         ) {
             info!("refusing lock as another client is currently locking");
+            return;
+        }
+
+        if matches!(self.lock_state, LockState::Sealed) {
+            info!("locking session (taking over the startup seal)");
+
+            let lock = confirmation.ext_session_lock().clone();
+            confirmation.lock();
+            self.lock_state = LockState::Locked(lock);
+            self.queue_redraw_all();
+
             return;
         }
 
@@ -7550,6 +7574,7 @@ impl Niri {
 
         for output_state in self.output_state.values_mut() {
             output_state.lock_surface = None;
+            output_state.lock_color_buffer.set_color(CLEAR_COLOR_LOCKED);
         }
         self.queue_redraw_all();
     }
@@ -7610,7 +7635,7 @@ impl Niri {
         // Consider only the fully locked state here. When using the locked hint with sleep
         // inhibitor tools, we want to allow sleep only after the screens are fully cleared with
         // the lock screen, which corresponds to the Locked state.
-        let locked = matches!(self.lock_state, LockState::Locked(_));
+        let locked = matches!(self.lock_state, LockState::Sealed | LockState::Locked(_));
 
         if self.locked_hint.is_some_and(|h| h == locked) {
             return;
@@ -7635,8 +7660,8 @@ impl Niri {
 
     pub fn new_lock_surface(&mut self, surface: LockSurface, output: &Output) {
         let lock = match &self.lock_state {
-            LockState::Unlocked => {
-                error!("tried to add a lock surface on an unlocked session");
+            LockState::Unlocked | LockState::Sealed => {
+                error!("tried to add a lock surface without an active lock");
                 return;
             }
             LockState::WaitingForSurfaces { confirmation, .. } => confirmation.ext_session_lock(),
